@@ -266,34 +266,133 @@ pub fn word_counts_borrowed(text: &str) -> HashMap<&str, usize> {
 
 **过关自测**：为另一个函数增加“仅忽略 ASCII 大小写”的测试。`"Rust rust Rust!"` 应有两个键，`rust` 计数为 2，`rust!` 为 1。想想为什么把 `to_ascii_lowercase()` 的临时结果借给表行不通，而直接把它作为 `String` 键却可以。
 
-## 第三课：一个可测试的 Web API
+## E · 单线程上的异步协作
+
+**问题：只有一个线程，等消息的人会不会把发消息的人堵住？** 需要会读 `Result` 和 `?`；不需要会 HTTP。[Tokio 实验](lessons/03-web-api/examples/greeting_channel.rs) 不用端口、定时器或外部服务。
 
 ```bash
-cargo test --manifest-path lessons/03-web-api/Cargo.toml
+cargo run --manifest-path lessons/03-web-api/Cargo.toml --example greeting_channel
+cargo test --manifest-path lessons/03-web-api/Cargo.toml --example greeting_channel
+```
+
+### E1 · 调用异步函数得到什么
+
+先找 `let response = greet(receiver);`。虽然这一行在 `println!("准备完毕")` 之前，一次运行却是这样：
+
+```text
+准备完毕
+等待名字
+发送名字
+Hello, Rust!
+```
+
+`async fn` 调用时先产生一个 **Future**（表示尚待推进的计算），不会立刻进入函数体。`#[tokio::main(flavor = "current_thread")]` 为 `main` 建立单线程运行时，由它驱动异步计算。`.await` 等的是结果，不是“另开一个线程”。如果结果已就绪，就直接继续；否则当前计算可以暂停，把执行机会让出去。
+
+### E2 · 手推一次发送与唤醒
+
+`oneshot::channel()` 给出配对的发送端和接收端，只传一个值。`tokio::join!` 同时推进两个 Future，并按**参数顺序**返回各自的结果。下面是一种执行过程：
+
+| 时刻 | 接收分支 `response` | 发送分支 `delivery` |
+| --- | --- | --- |
+| 建立 | 持有接收端，还没执行函数体 | 持有发送端和名字 |
+| 等待 | `receiver.await` 暂时取不到值，登记唤醒方式 | 有机会执行 |
+| 发送 | 可以再次被轮询 | `send(name)` 把 `String` 的所有权交给通道 |
+| 汇合 | 得到名字，构造 `Ok("Hello, Rust!")` 对应的结果 | 已完成，返回 `()` |
+
+两个分支在同一个任务里**并发**推进，不需要同时在两个核心上**并行**运行。如果先 `response.await`，等它结束才开始发送，而发送端还活着，就会一直等下去。换成耗时的同步计算也不会因为加上 `async` 就自动让出线程。
+
+### E3 · 消息没来，是空值还是错误
+
+`let name = receiver.await?;` 可以拆成两步：`.await` 得到 `Result<String, RecvError>`，`?` 才取出名字或提前返回。读测试 `closed_sender_is_an_error_not_an_empty_name`：`drop(sender)` 主动关闭发送端，接收端不会永远等待，而会报告没有收到消息。
+
+**动手**：仿照 `delivers_the_name_on_one_thread` 新写一个 `#[tokio::test]`，输入 `String::new()`。先预测它与关闭发送端有何不同，再运行测试。只验证结果，不依赖日志的交错顺序。
+
+<details>
+<summary>验收：空名字由谁负责？</summary>
+
+`assert_eq!(exchange(String::new()).await.unwrap(), "Hello, !");` 能通过。空字符串也是成功传递的值；通道只负责传送，不负责判定名字是否合理。下一节把这条业务规则放到请求处理函数里。
+
+</details>
+
+## F · 从请求到响应
+
+**问题：同样返回 400，为什么有的请求根本没进 `greet`？** 能读结构体、`Result` 和 `.await` 就能开始。[服务和测试](lessons/03-web-api/src/main.rs) 与 E 的实验互不依赖。[依赖清单](lessons/03-web-api/Cargo.toml) 里 Tokio 提供运行时和网络，Axum 负责路由与提取参数，Serde 负责数据类型转换，Tower 用于测试服务。
+
+### F1 · 先观察一条成功请求
+
+先跑不占端口的测试，第二条命令才会启动本地服务：
+
+```bash
+cargo test --manifest-path lessons/03-web-api/Cargo.toml --bin web_api
 cargo run --manifest-path lessons/03-web-api/Cargo.toml
 ```
 
-服务只监听本机 `127.0.0.1:3000`。保持服务运行，另开终端：
+服务只监听本机 `127.0.0.1:3000`。另开终端，`-i` 让 curl 连响应头一起显示，`-d` 在这里发送 POST 请求：
 
 ```bash
 curl -i http://127.0.0.1:3000/health
 curl -i -H 'content-type: application/json' \
-  -d '{"name":"Rust"}' http://127.0.0.1:3000/greet
+  -d '{"name":" Rust "}' http://127.0.0.1:3000/greet
+```
+
+第一个请求得到纯文本 `ok`。第二个得到 `200`、`application/json` 和 `{"message":"Hello, Rust!"}`。注意空格消失在哪里：
+
+```mermaid
+flowchart LR
+    R["POST /greet"] --> A["Axum 路由"]
+    A --> J["Json 提取器 + Serde"]
+    J -->|成功| H["greet: trim 与长度检查"]
+    J -->|失败| X["框架拒绝请求"]
+    H --> M["状态码 + Json(Message)"]
+    M --> S["序列化为 HTTP 响应"]
+```
+
+### F2 · 沿着类型读框架
+
+1. **启动**：`TcpListener::bind(...).await?` 等待绑定地址，端口占用等错误由 `?` 传给 `main` 的调用方。`Box<dyn std::error::Error>` 允许入口统一返回不同的错误类型。`axum::serve` 把连接交给路由。
+2. **选路**：`app()` 只构造路由，不绑定端口。`post(greet)` 注册函数，等请求到来时才调用，和立即调用 `greet(...)` 不同。
+3. **输入**：`Json(request): Json<GreetRequest>` 的冒号右边是提取器类型，左边是解构模式，取出里面的 `request`。`#[derive(Deserialize)]` 让 Serde 能按结构体字段从数据中还原实例。缺少必需的 `name: String` 就无法构造实例。
+4. **业务**：`trim()` 借用去掉两端空白后的切片。`name.len()` 数 UTF-8 字节，`name.chars().count()` 数 Unicode 标量值。`"学"` 是 3 字节、1 个标量值。组合表情可能包含多个标量值，这里并不计算用户感知的字形数量。
+5. **输出**：`format!` 生成自有的 `String`，不再依赖请求的寿命。`#[derive(Serialize)]` 使 `Message` 可序列化；Axum 将 `(StatusCode, Json<Message>)` 转成带状态码、响应头和 JSON 正文的响应。
+
+### F3 · 区分路由、格式和业务错误
+
+对照下面两次调用的 `Content-Type` 和正文。完成后在服务终端按 `Ctrl+C` 停止；如果本机端口已占用，仍可独立运行上述测试。
+
+```bash
+curl -i -H 'content-type: application/json' \
+  -d '{' http://127.0.0.1:3000/greet
 curl -i -H 'content-type: application/json' \
   -d '{"name":"  "}' http://127.0.0.1:3000/greet
 ```
 
-健康检查返回 `200`；问候返回 JSON，例如 `{"message":"Hello, Rust!"}`；空白或超过 100 个字符的名字返回 `400`。按 `Ctrl+C` 停止服务。若端口已被占用，请先停止占用它的进程。
+| 实验（默认 `POST /greet`，请求为 JSON） | 结果 | 由谁决定 |
+| --- | --- | --- |
+| `GET /course`（练习前）或 `GET /greet` | 404 或 405 | 路由：路径不存在，或方法不匹配 |
+| 请求头改成 `Content-Type: text/plain` | 415 | 提取器：媒体类型不符合要求 |
+| `{` | 400，纯文本 | 提取器：JSON 语法不完整 |
+| `{}` 或 `{"name":42}` | 422 | 提取器：JSON 合法，但还原不出 `GreetRequest` |
+| `{"name":"  "}` 或去空白后超过 100 个标量值 | 400，JSON | `greet`：名字不符合业务规则 |
+| `{"name":" Rust "}` | 200，JSON | `greet`：校验通过 |
 
-阅读 `lessons/03-web-api/src/main.rs`：Tokio 运行异步服务，Axum 将请求路由到处理函数，Serde 在 JSON 和结构体之间转换。测试使用 Tower 直接调用路由，不需要启动网络服务。实际项目还需要考虑认证、超时、请求体限制、监控和部署，本示例不是生产模板。
+这是当前示例、锁定依赖和默认拒绝响应的行为，不是所有框架的通用规定。只修改 `greet` 函数体无法统一前面几种错误的正文，因为它们在进入函数体之前已经返回了。
 
-动手试试：
+### F4 · 不开端口也能测 HTTP
 
-1. 跑测试，再发送上面的三个请求，对照状态码和响应体。
-2. 为缺少 `name` 字段和非字符串名字添加测试；观察 Axum 如何拒绝无效请求。
-3. 增加一个返回课程名称的 `GET` 路由，先写路由测试，再用 curl 验证。
+读 `post_greet`：先构造有方法、路径、头和正文的 `Request`，再用 Tower 的 `app().oneshot(request).await` 把一个请求交给路由。这里的 `oneshot` 是一次服务调用，**不是** E 中的 Tokio 通道。它会经过真实的路由和提取器，但不测试 TCP 绑定。`to_bytes(response.into_body(), 1024)` 中的上限只约束测试读取的响应，不是服务的请求大小限制。
 
-完成标志：能独立启动服务、解释请求经过的路径，并通过测试验证新路由。
+```bash
+cargo test --manifest-path lessons/03-web-api/Cargo.toml greet_route_rejects
+```
+
+**挑战：从失败的测试出发加一个端点。** 在 `tests` 中复制 `health_route_returns_ok` 并改名，把请求改为 `GET /course`，期望 200 和正文 `Rust 101`。先确认失败在 404，再修改 `app()`，重跑本节全部测试，最后重启服务用 `curl -i http://127.0.0.1:3000/course` 检查。
+
+<details>
+<summary>提示与代码审查清单</summary>
+
+可以在 `Router::new()` 后加 `.route("/course", get(|| async { "Rust 101" }))`。这里返回纯文本；如果约定返回 JSON，测试也要检查 `Content-Type` 和 JSON 正文。复核原有健康检查、非法 JSON、空白名字及 100/101 个汉字的边界测试仍通过。
+
+</details>
 
 ## 继续学习
 
