@@ -1,3 +1,8 @@
+//! 成绩分类：把“怎么判定”和“怎么展示”分开。
+//!
+//! 先运行 `cargo run`，再把 `scores` 改为 `[59, 60, 101]`。
+//! `classify` 不打印、不读输入，因此 `cargo test` 可以直接验证它的返回值。
+
 fn classify(score: u8) -> Option<&'static str> {
     if score > 100 {
         None
@@ -9,8 +14,10 @@ fn classify(score: u8) -> Option<&'static str> {
 }
 
 fn main() {
-    for score in [42, 73, 100] {
-        println!("{score}: {:?}", classify(score));
+    let scores: [u8; 3] = [42, 73, 100];
+    for score in scores {
+        let label = classify(score);
+        println!("{score}: {label:?}");
     }
 }
 
