@@ -153,22 +153,118 @@ let points = raw.trim().parse::<i32>().map_err(|_| ScoreError::InvalidInteger)?;
 
 </details>
 
-## 第二课：所有权与借用
+## C · 所有权与借用实验室
+
+**问题：原文被释放之后，首词和词频表还能用吗？** 两个函数都接收 `&str`，答案却不一样。认识函数和 `Option` 即可，本节不依赖成绩项目。
+
+[打开实验讲义与反例](lessons/02-ownership/src/lib.rs) · [查看调用方](lessons/02-ownership/src/main.rs)
 
 ```bash
 cargo run --manifest-path lessons/02-ownership/Cargo.toml
-cargo test --manifest-path lessons/02-ownership/Cargo.toml
+cargo test --manifest-path lessons/02-ownership/Cargo.toml --doc -- --show-output
+cargo doc --manifest-path lessons/02-ownership/Cargo.toml --no-deps --open
 ```
 
-`word_counts` 借用 `&str`，不拿走调用方的 `String`；返回的 `HashMap` 拥有自己的 `String` 键。`entry(...).or_insert(0)` 提供可修改的计数，`get` 返回 `Option`。空白分词按 Rust 的 Unicode 空白规则进行，大小写和标点目前不做归一化。
+最后一条命令会在本机浏览器中打开库文档，点 `first_word` 读借用实验。`src/lib.rs` 里的 `pub` 函数对外可见，`src/main.rs` 用 `use ownership::{...}` 引入它们。文档里的 Rust 代码块也是测试，标记 `compile_fail` 的反例要被编译器**拒绝**才通过。看到 `error` 先别慌，检查最后的 `test result`。
 
-动手试试：
+### C1 · 移动的是所有权，不是变量名
 
-1. 在调用后再次打印原始文本，解释为什么仍能使用它。
-2. 添加空字符串和多个空格的测试，预测结果后运行。
-3. 修改实现，使英文单词忽略大小写；先添加测试，注意不要假设所有语言的大小写转换都一样。
+`String::from("rust book")` 创建拥有 UTF-8 内容的字符串。可以把 `String` 想成管理一块缓冲区的句柄，记录地址、长度和容量。离开作用域时，由所有者负责释放资源。
 
-完成标志：能说明借用输入与返回自有数据的区别，并用测试验证修改。
+| 操作 | 随后还能用原绑定吗？ | 原因 |
+| --- | --- | --- |
+| `let b = a;`（`a` 是 `u8`） | 能 | `u8` 实现了 `Copy`，赋值后两边都有值 |
+| `let b = text;`（`text` 是 `String`） | 不能直接读原值 | 所有权移动给 `b`，不需要复制整段文字 |
+| `let b = &text;` | 能共享读取 | `b` 借用，不负责释放原文 |
+| `let b = text.clone();` | 能 | 两个独立的 `String`，代价是复制内容 |
+
+找到输出里的 **E0382**。先指认“在哪一行移动、在哪一行又读了旧绑定”。若只想读文本，选借用；若之后只用新名字，直接用新绑定即可。不要一看到移动错误就加 `clone()`。
+
+### C2 · 为什么读写顺序能决定编译结果
+
+`String` 拥有内容，`&str` 是指向一段有效 UTF-8 的共享切片，记录起点和字节长度。把 `&text` 传给需要 `&str` 的函数时，Rust 可以自动把 `&String` 转成 `&str`，不复制内容。这样函数也能接收字符串字面量。
+
+```text
+读：first_word(&text)  ───────────────→  使用 first
+写：                    push_str(...)               ← 借用重叠，E0502
+
+读：first_word(&text)  →  最后一次使用 first
+写：                                          push_str(...)  ← 可以编译
+```
+
+访问同一份数据时，可以有多个共享借用 `&T`，或者一个独占借用 `&mut T`。`push_str` 需要后者，追加时缓冲区还可能换地址。即使容量足够、不发生搬迁，这条借用规则也成立。`let mut text` 只是允许修改，并不会消除借用冲突。
+
+**动手**：在 `main` 中给 `text` 加 `mut`，把 `text.push_str(" today");` 放在取得 `first` 之后、打印它之前。执行 `cargo check --manifest-path lessons/02-ownership/Cargo.toml`，沿着 E0502 的三个标记找出借用、修改和后续读取。把追加移到最后一次读取 `first` 之后再检查。需要更多解释可运行 `rustc --explain E0502`。
+
+### C3 · 生命周期表达的是关系
+
+`fn first_word(text: &str) -> Option<&str>` 只有一个输入引用，编译器能省略生命周期标注。写全就是 `fn first_word<'a>(text: &'a str) -> Option<&'a str>`。它告诉调用方：**返回的切片不能比借来的文本活得更久**，而不是让文本多活一会儿。
+
+**过关实验**：看 E0597 的内外两层花括号。如果必须在原文释放后保留首词，又不想复制全文，该在什么时候做什么？
+
+<details>
+<summary>对照：只复制还需要的部分</summary>
+
+在内层、`text` 还有效时写 `first = first_word(&text).map(str::to_owned);`。`Option::map` 只在 `Some` 时转换里面的值，得到 `Option<String>`。外层可用 `assert_eq!(first.as_deref(), Some("rust"));` 比较内容。如果原文可以活到最后，直接保留切片更简单。
+
+</details>
+
+## D · 迭代器与集合
+
+**问题：怎样统计词频，又让调用方自由释放原文？** 需要知道 `&str` 借用文本、`String` 拥有文本。可直接读 [word_counts 和单元测试](lessons/02-ownership/src/lib.rs)，实验只用标准库。
+
+```bash
+cargo test --manifest-path lessons/02-ownership/Cargo.toml --lib
+cargo run --manifest-path lessons/02-ownership/Cargo.toml
+```
+
+### D1 · 迭代器不是一袋已经切好的词
+
+`split_whitespace()` 返回迭代器，按需交出 `&str`，不必先收集成数组。`Iterator` 是一个 trait（对行为的约定），其中 `next(&mut self)` 既要推进位置，也要用 `Option` 表达还有没有下一项。`first_word` 只取一次；`word_counts` 的 `for` 则取到 `None` 为止。
+
+对 `"  rust\trust safe "` 手推四次 `next()`：`Some("rust")` → `Some("rust")` → `Some("safe")` → `None`。多个空白不会产生空词。它按 Unicode 空白切分，不会替你给中文断词，也不移除标点。
+
+### D2 · 拆开一次哈希表更新
+
+`HashMap<K, V>` 用泛型表示键和值的类型。这里 `K` 是 `String`，`V` 是适合计数的 `usize`。键需要支持相等比较和哈希（`Eq`、`Hash`），这样表才能找到同一个词。`HashMap::new()` 没写类型，编译器能从插入操作和函数返回类型推断。
+
+```rust
+let count = counts.entry(word.to_owned()).or_insert(0);
+*count += 1;
+```
+
+| 当前词 | `entry` 找到什么 | `or_insert(0)` 给出的可变引用指向 | 写回之后 |
+| --- | --- | --- | --- |
+| 第一个 `rust` | 空位 | 新插入的 0 | `rust: 1` |
+| 第二个 `rust` | 已有键 | 原来的 1，没有重置 | `rust: 2` |
+| `safe` | 空位 | 新插入的 0 | `safe: 1` |
+
+`count` 是 `&mut usize`，`*count` 指向表里那一格，所以修改能保留下来。查询的 `counts.get("rust")` 则返回 `Option<&usize>`：`Some(&2)` 借出计数，`None` 表示键不存在。要展示数字而不是调试结构，可用 `counts.get("rust").copied().unwrap_or(0)`；这会有意把“缺失”显示为 0。
+
+### D3 · 为独立的结果付出多少复制成本
+
+对照 C 的首词，词频表用 `word.to_owned()` 复制键，因而可以独立于原文存在。代价是调用 `entry` **之前**就构造了 `String`，重复词也会做这一步。如果表只在原文有效时使用，能否改用 `HashMap<&str, usize>`？
+
+**挑战**：在库里另写 `word_counts_borrowed`，不要改掉原函数的承诺。先验证 `"rust rust"` 仍得到 2，再像 `word_counts` 的文档测试那样把原文放进内层作用域，试着在外面读取表。
+
+<details>
+<summary>参考实现与取舍</summary>
+
+```rust
+pub fn word_counts_borrowed(text: &str) -> HashMap<&str, usize> {
+    let mut counts = HashMap::new();
+    for word in text.split_whitespace() {
+        *counts.entry(word).or_insert(0) += 1;
+    }
+    counts
+}
+```
+
+只借用键省去了每个词的字符串复制，哈希表本身仍要分配空间。外层读取应该遇到 E0597。一次性处理同一份长文本适合借用；逐行复用输入缓冲区、最后合并所有行的计数时，自有键更容易管理。
+
+</details>
+
+**过关自测**：为另一个函数增加“仅忽略 ASCII 大小写”的测试。`"Rust rust Rust!"` 应有两个键，`rust` 计数为 2，`rust!` 为 1。想想为什么把 `to_ascii_lowercase()` 的临时结果借给表行不通，而直接把它作为 `String` 键却可以。
 
 ## 第三课：一个可测试的 Web API
 
